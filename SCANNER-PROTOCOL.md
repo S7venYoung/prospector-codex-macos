@@ -49,3 +49,15 @@ Only a matching Studio request ID and accepted acknowledgement counts as success
 notifications and rejected/absent acknowledgements do not. Subsystem index zero is valid.
 The app does not persist AI state in firmware settings or modify keyboard WPM.
 Unsupported legacy firmware is probed with backoff; original quota/dashboard sync remains available.
+
+
+### Existing quota channel and KuroCat Studio cards
+
+KuroCat Night/Day reuse `s7venyoung__codex_metrics`; there is no second quota channel.
+`Request.set_metrics` wraps the existing metric fields once: used5h=1, tokens=2,
+updatedAt=3, reset5hMinutes=4, used7d=5. Optional field 6 carries remaining seconds
+until the official secondary window resets. It forwards `Snapshot.secondary.resetsAt`
+from the existing Codex account read; no new API/credentials or quota collection is used.
+Old firmware ignores field 6; old companion versions leave weekly reset unknown.
+The scanner expires quota display data after 90 seconds without a refresh. Percentage
+zero remains a real zero; unsupported/absent values render `--`.

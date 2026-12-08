@@ -47,7 +47,8 @@ final class OfficialQuotaReader {
                 totalTokens: logs.totalTokens,
                 resetInMinutes: p.map { UInt32(max(0, ($0.resetsAt - now.timeIntervalSince1970) / 60)) },
                 updatedAt: logs.updatedAt, quotaAgeSeconds: UInt32(age),
-                primaryResetAt: p.map { UInt32($0.resetsAt) })
+                primaryResetAt: p.map { UInt32($0.resetsAt) },
+                secondaryResetAt: s.map { UInt32($0.resetsAt) })
         }
     }
 

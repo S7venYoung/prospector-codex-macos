@@ -13,6 +13,7 @@ struct CodexMetrics {
     let updatedAt: UInt32
     var quotaAgeSeconds: UInt32 = 86_400
     var primaryResetAt: UInt32? = nil
+    var secondaryResetAt: UInt32? = nil
 }
 
 enum BridgeError: LocalizedError {
@@ -206,6 +207,8 @@ final class ProspectorSerialBridge: @unchecked Sendable {
             + Proto.field(4, value: UInt64(metrics.resetInMinutes ?? 0))
             // 255 is the firmware's explicit "weekly quota unavailable" marker.
             + Proto.field(5, value: UInt64(metrics.weekUsedPercent ?? 255))
+            // Optional additive field on the same channel; legacy firmware ignores it.
+            + Proto.field(6, value: UInt64(metrics.secondaryResetAt.map { $0 > metrics.updatedAt ? $0 - metrics.updatedAt : 0 } ?? 0))
         // CallRequest.payload is the custom Request message itself. Its first
         // field is UpdateRequest, so body needs exactly one enclosing field.
         let payload = Proto.field(1, bytes: body)

@@ -163,6 +163,21 @@ final class AgentTransportTests: XCTestCase {
         _ = service.poll(config, now: now.addingTimeInterval(4)); let before = opens
         _ = service.poll(config, now: now.addingTimeInterval(5)); XCTAssertEqual(opens, before)
     }
+    func testExistingQuotaChannelCarriesWeeklyResetWithoutNewSubsystem() throws {
+        let transport = AgentTestTransport()
+        transport.subsystems = ["s7venyoung__codex_metrics": 0]
+        let bridge = ProspectorSerialBridge(availablePorts: { [self.path] }, makePort: { _ in transport })
+        var value = CodexMetrics(usedPercent: 28, weekUsedPercent: 59, totalTokens: 123,
+            resetInMinutes: 138, updatedAt: 1_800_000_000)
+        value.secondaryResetAt = 1_800_280_800
+        XCTAssertEqual(try bridge.connectAndSync(value, selectedPath: path), "USB")
+        let body = try Proto.child(field: 1, in: XCTUnwrap(transport.payloads.first))
+        XCTAssertEqual(try Proto.unsigned(field: 1, in: body), 28)
+        XCTAssertEqual(try Proto.unsigned(field: 4, in: body), 138)
+        XCTAssertEqual(try Proto.unsigned(field: 5, in: body), 59)
+        XCTAssertEqual(try Proto.unsigned(field: 6, in: body), 280_800)
+        XCTAssertNil(bridge.identifiedSerialPath)
+    }
     func testMalformedProtobufDoesNotHangOrOverflow() {
         XCTAssertTrue(Proto.children(field: 1, in: [15]).isEmpty)
         XCTAssertTrue(Proto.children(field: 1, in: [10] + [UInt8](repeating: 255, count: 10)).isEmpty)
