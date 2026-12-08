@@ -23,9 +23,9 @@ enum BridgeError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .noReceiver: return "æªåç° Prospector æ¥æ¶å¨ï¼è¯·ç¡®è®¤ USB å·²è¿æ¥"
-        case .invalidResponse: return "æ¥æ¶å¨ååºæ æ"
-        case .subsystemMissing: return "å½ååºä»¶æ²¡æ Codex metrics å­ç³»ç»"
+        case .noReceiver: return "未发现 Prospector 接收器；请确认 USB 已连接"
+        case .invalidResponse: return "接收器响应无效"
+        case .subsystemMissing: return "当前固件没有支持的同步通道"
         case .serial(let message): return message
         }
     }
@@ -46,50 +46,108 @@ enum CodexMetricsReader {
     }
 }
 
-final class ProspectorSerialBridge {
-    private let subsystemIdentifier = "s7venyoung__codex_metrics"
-    private var port: SerialPort?
-    // Do not use zero: protobuf omits a zero request ID, the same shape used
-    // by asynchronous Studio notifications. Starting at one lets us ignore
-    // those notifications while waiting for an RPC response.
-    private var nextRequestID: UInt32 = 1
+protocol ProspectorTransport: AnyObject {
+    var scannerProtocolVersion: Int { get }
+    func isScanner() throws -> Bool
+    func write(_ bytes: [UInt8]) throws
+    func writeText(_ text: String) throws
+    func readTextLine(timeout: TimeInterval) throws -> String
+    func readFrame(timeout: TimeInterval) throws -> [UInt8]
+}
 
-    func connectAndSync(_ metrics: CodexMetrics, system: SystemMetrics? = nil,
-                        selectedPath: String = "", excludingPaths: Set<String> = []) throws {
+enum AgentSyncResult: Equatable { case sent, unsupported }
+
+// Every mutable field is protected by SerialTransportGate, including both sync callers.
+final class ProspectorSerialBridge: @unchecked Sendable {
+    private let subsystemIdentifier = "s7venyoung__codex_metrics"
+    private var port: ProspectorTransport?
+    private var connectedPath: String?
+    private var capabilities: [String: UInt32] = [:]
+    private var scanner = false
+    private var nextRequestID: UInt32 = 1
+    private let availablePorts: () -> [String]
+    private let makePort: (String) throws -> ProspectorTransport
+
+    init(availablePorts: @escaping () -> [String] = SerialDeviceRouting.availablePorts,
+         makePort: @escaping (String) throws -> ProspectorTransport = { try SerialPort(path: $0) }) {
+        self.availablePorts = availablePorts; self.makePort = makePort
+    }
+    var identifiedSerialPath: String? { SerialTransportGate.access { connectedPath } }
+    func disconnect() { SerialTransportGate.access {
+        port = nil; connectedPath = nil; capabilities = [:]; scanner = false
+        SerialTransportGate.setProspectorPath(nil)
+    } }
+    private func connection(selectedPath: String, excludingPaths: Set<String>) throws {
+        var excluded = excludingPaths
+        if let path = SerialTransportGate.cubePath { excluded.insert(path) }
         let candidates = try SerialDeviceRouting.candidates(for: .prospector, selected: selectedPath,
-            available: SerialDeviceRouting.availablePorts(), excluding: excludingPaths)
+            available: availablePorts(), excluding: excluded)
+        if port != nil, let connectedPath, candidates.contains(connectedPath), availablePorts().contains(connectedPath) { return }
+        disconnect()
         var lastError: Error = BridgeError.noReceiver
-        defer { port = nil }
         for device in candidates {
-            var identified = false
             do {
-                let serial = try SerialPort(path: device)
-                port = serial
-                if try serial.isScanner() {
-                    identified = true
-                    try syncScanner(serial, metrics: metrics)
-                    return
-                }
-                let list = try requestList()
-                guard list[subsystemIdentifier] != nil || list["velvet_display"] != nil else {
-                    throw BridgeError.subsystemMissing
-                }
-                identified = true
-                try syncStudio(metrics, system: system, list: list)
+                port = try makePort(device)
+                scanner = try port!.isScanner()
+                capabilities = scanner ? [:] : try requestList()
+                guard scanner || capabilities[subsystemIdentifier] != nil || capabilities["velvet_display"] != nil ||
+                    capabilities[AgentStatusProtocol.identifier] != nil else { throw BridgeError.subsystemMissing }
+                connectedPath = device
+                SerialTransportGate.setProspectorPath(device)
                 return
             } catch {
-                port = nil
-                // Once identified, data errors must not redirect to another device.
-                if identified || !selectedPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    throw error
-                }
-                lastError = error
+                disconnect(); lastError = error
+                if !selectedPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { throw error }
             }
         }
         throw lastError
     }
+    func connectAndSync(_ metrics: CodexMetrics, system: SystemMetrics? = nil,
+                        selectedPath: String = "", excludingPaths: Set<String> = [], keepAlive: Bool = false) throws -> String {
+        try SerialTransportGate.access {
+            do {
+                try connection(selectedPath: selectedPath, excludingPaths: excludingPaths)
+                defer { if !keepAlive || capabilities[AgentStatusProtocol.identifier] == nil { disconnect() } }
+                if scanner { try syncScanner(port!, metrics: metrics) }
+                else { try syncStudio(metrics, system: system, list: capabilities) }
+                let agentOnly = !scanner && capabilities[subsystemIdentifier] == nil && capabilities["velvet_display"] == nil
+                return agentOnly ? (keepAlive ? "USB · AI 通道就绪" : "USB · 仅支持 AI（未启用）") : "USB"
+            } catch { disconnect(); throw error }
+        }
+    }
+    func syncAgent(_ state: CodexAgentState, selectedPath: String = "",
+                   excludingPaths: Set<String> = []) throws -> AgentSyncResult {
+        try SerialTransportGate.access {
+            do {
+                try connection(selectedPath: selectedPath, excludingPaths: excludingPaths)
+                guard let index = capabilities[AgentStatusProtocol.identifier] else {
+                    disconnect(); return .unsupported
+                }
+                try requestAgent(state, index: index)
+                return .sent
+            } catch { disconnect(); throw error }
+        }
+    }
 
-    private func syncScanner(_ serial: SerialPort, metrics: CodexMetrics) throws {
+    func stopAgent() {
+        SerialTransportGate.access {
+            if port != nil, let index = capabilities[AgentStatusProtocol.identifier] {
+                try? requestAgent(.idle, index: index)
+            }
+            disconnect()
+        }
+    }
+    private func requestAgent(_ state: CodexAgentState, index: UInt32) throws {
+        let call = Proto.field(1, value: UInt64(index)) + Proto.field(2, bytes: AgentStatusProtocol.payload(state))
+        let response = try self.call(custom: Proto.field(2, bytes: call))
+        let body = try Proto.child(field: 1, in: response)
+        let custom = try Proto.child(field: 100, in: body)
+        let result = try Proto.child(field: 2, in: custom)
+        let payload = try Proto.child(field: 2, in: result)
+        guard AgentStatusProtocol.accepted(payload) else { throw BridgeError.serial("接收器未接受 KuroCat AI 状态") }
+    }
+
+    private func syncScanner(_ serial: ProspectorTransport, metrics: CodexMetrics) throws {
         // Scanner v2 can update each field independently, including unknowns.
         try serial.writeText(ScannerProtocol.frame(metrics, version: serial.scannerProtocolVersion))
         guard try serial.readTextLine(timeout: 2).trimmingCharacters(in: .whitespacesAndNewlines) == "OK" else {
@@ -107,7 +165,7 @@ final class ProspectorSerialBridge {
             try requestMetrics(subsystemIndex: index, metrics: metrics)
             sent = true
         }
-        guard sent else { throw BridgeError.subsystemMissing }
+        guard sent || list[AgentStatusProtocol.identifier] != nil else { throw BridgeError.subsystemMissing }
     }
 
     private func requestKeyboardDashboard(settingsIndex: UInt32, namespaceIndex: UInt32, metrics: CodexMetrics, system: SystemMetrics) throws {
@@ -156,9 +214,10 @@ final class ProspectorSerialBridge {
     }
 
     private func call(custom: [UInt8]) throws -> [UInt8] {
-        guard let port else { throw BridgeError.serial("ä¸²å£æªæå¼") }
+        guard let port else { throw BridgeError.serial("串口未打开") }
         let id = nextRequestID
-        nextRequestID += 1
+        nextRequestID &+= 1
+        if nextRequestID == 0 { nextRequestID = 1 }
         let request = Proto.field(1, value: UInt64(id)) + Proto.field(100, bytes: custom)
         try port.write(Framing.encode(request))
         let deadline = Date().addingTimeInterval(6)
@@ -170,34 +229,35 @@ final class ProspectorSerialBridge {
                 if Date() >= deadline { throw error }
             }
         }
-        throw BridgeError.serial("æ¥æ¶å¨ååºè¶æ¶ï¼è¯·éåº DYA åéè¯")
+        throw BridgeError.serial("接收器响应超时；请退出 DYA 后重试")
     }
 }
 
-private final class SerialPort {
+private final class SerialPort: ProspectorTransport {
     private(set) var scannerProtocolVersion = 1
     private let fd: Int32
     private var frame: [UInt8] = []
     private var started = false
     private var escaped = false
     private var textBytes: [UInt8] = []
+    private var receivedFrames: [[UInt8]] = []
 
     init(path: String) throws {
         fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK)
-        guard fd >= 0 else { throw BridgeError.serial("æ æ³æå¼ \(path)ï¼\(String(cString: strerror(errno)))") }
+        guard fd >= 0 else { throw BridgeError.serial("无法打开 \(path)：\(String(cString: strerror(errno)))") }
         var options = termios()
-        guard tcgetattr(fd, &options) == 0 else { close(fd); throw BridgeError.serial("æ æ³è¯»åä¸²å£è®¾ç½®") }
+        guard tcgetattr(fd, &options) == 0 else { close(fd); throw BridgeError.serial("无法读取串口设置") }
         cfmakeraw(&options)
         // Match ZMK Studio / Chromium Web Serial exactly. The receiver's CDC
         // endpoint expects line coding 12500; B115200 causes its RPC replies
         // to time out even though the device node opens successfully.
         cfsetspeed(&options, speed_t(B9600))
         options.c_cflag |= tcflag_t(CLOCAL | CREAD)
-        guard tcsetattr(fd, TCSANOW, &options) == 0 else { close(fd); throw BridgeError.serial("æ æ³éç½®ä¸²å£") }
+        guard tcsetattr(fd, TCSANOW, &options) == 0 else { close(fd); throw BridgeError.serial("无法配置串口") }
         var requestedSpeed: speed_t = 12_500
         guard ioctl(fd, iosSerialSpeed, &requestedSpeed) != -1 else {
             close(fd)
-            throw BridgeError.serial("æ æ³å° Prospector ä¸²å£è®¾ä¸º 12500 æ³¢ç¹ç")
+            throw BridgeError.serial("无法将 Prospector 串口设为 12500 波特率")
         }
     }
 
@@ -205,7 +265,7 @@ private final class SerialPort {
 
     func write(_ bytes: [UInt8]) throws {
         let written = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, bytes.count) }
-        guard written == bytes.count else { throw BridgeError.serial("ä¸²å£åå¥å¤±è´¥") }
+        guard written == bytes.count else { throw BridgeError.serial("串口写入失败") }
     }
 
     func writeText(_ text: String) throws {
@@ -253,6 +313,7 @@ private final class SerialPort {
     }
 
     func readFrame(timeout: TimeInterval) throws -> [UInt8] {
+        if !receivedFrames.isEmpty { return receivedFrames.removeFirst() }
         let end = Date().addingTimeInterval(timeout)
         var buffer = [UInt8](repeating: 0, count: 256)
         let bufferLength = buffer.count
@@ -260,17 +321,19 @@ private final class SerialPort {
             let count = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, bufferLength) }
             if count > 0 {
                 for byte in buffer.prefix(Int(count)) {
-                    if let complete = receive(byte) { return complete }
+                    if let complete = receive(byte) { receivedFrames.append(complete) }
                 }
+                if !receivedFrames.isEmpty { return receivedFrames.removeFirst() }
             } else {
                 usleep(10_000)
             }
         }
-        throw BridgeError.serial("æ¥æ¶å¨ååºè¶æ¶ï¼è¯·éåº DYA åéè¯")
+        throw BridgeError.serial("接收器响应超时；请退出 DYA 后重试")
     }
 
     private func receive(_ byte: UInt8) -> [UInt8]? {
         if !started { if byte == 0xAB { started = true; frame.removeAll(); escaped = false }; return nil }
+        if frame.count >= 64 * 1024 { started = false; frame.removeAll(keepingCapacity: true); return nil }
         if escaped { frame.append(byte); escaped = false; return nil }
         if byte == 0xAC { escaped = true; return nil }
         if byte == 0xAD { started = false; return frame }
@@ -292,7 +355,7 @@ private enum Framing {
     }
 }
 
-private enum Proto {
+enum Proto {
     static func field(_ number: UInt64, value: UInt64) -> [UInt8] { var out = varint(number << 3); out += varint(value); return out }
     static func field(_ number: UInt64, bytes: [UInt8]) -> [UInt8] { var out = varint((number << 3) | 2); out += varint(UInt64(bytes.count)); out += bytes; return out }
     static func varint(_ value: UInt64) -> [UInt8] { var n = value; var out: [UInt8] = []; repeat { var b = UInt8(n & 0x7F); n >>= 7; if n != 0 { b |= 0x80 }; out.append(b) } while n != 0; return out }
@@ -310,7 +373,8 @@ private enum Proto {
             // proto3 omits that scalar entirely rather than encoding a zero.
             let index = (try? unsigned(field: 1, in: info)) ?? 0
             let identifier = String(bytes: try child(field: 2, in: info), encoding: .utf8) ?? ""
-            result[identifier] = UInt32(index)
+            guard let value = UInt32(exactly: index) else { throw BridgeError.invalidResponse }
+            result[identifier] = value
         }
         return result
     }
@@ -318,7 +382,7 @@ private enum Proto {
     static func requestID(in response: [UInt8]) -> UInt32? {
         guard let requestResponse = try? child(field: 1, in: response) else { return nil }
         guard let id = try? unsigned(field: 1, in: requestResponse) else { return nil }
-        return UInt32(id)
+        return UInt32(exactly: id)
     }
 
     static func child(field target: UInt64, in data: [UInt8]) throws -> [UInt8] {
@@ -333,12 +397,37 @@ private enum Proto {
     static func children(field target: UInt64, in data: [UInt8]) -> [[UInt8]] {
         var index = 0; var result: [[UInt8]] = []
         while index < data.count {
-            guard let tag = try? readVarint(data, &index) else { break }; let wire = tag & 7; let field = tag >> 3
-            if field == target && wire == 2, let length = try? readVarint(data, &index), index + Int(length) <= data.count { result.append(Array(data[index..<index + Int(length)])); index += Int(length) }
-            else { try? skip(wire, data, &index) }
+            guard let tag = try? readVarint(data, &index), tag >> 3 != 0 else { break }
+            let wire = tag & 7
+            if wire == 2 {
+                guard let length = try? readVarint(data, &index), length <= UInt64(data.count - index) else { break }
+                let end = index + Int(length)
+                if tag >> 3 == target { result.append(Array(data[index..<end])) }
+                index = end
+            } else { do { try skip(wire, data, &index) } catch { break } }
         }
         return result
     }
-    static func readVarint(_ bytes: [UInt8], _ index: inout Int) throws -> UInt64 { var value: UInt64 = 0; var shift: UInt64 = 0; while index < bytes.count && shift < 64 { let b = bytes[index]; index += 1; value |= UInt64(b & 0x7F) << shift; if b & 0x80 == 0 { return value }; shift += 7 }; throw BridgeError.invalidResponse }
-    static func skip(_ wire: UInt64, _ data: [UInt8], _ index: inout Int) throws { switch wire { case 0: _ = try readVarint(data, &index); case 2: let length = try readVarint(data, &index); guard index + Int(length) <= data.count else { throw BridgeError.invalidResponse }; index += Int(length); case 5: index += 4; case 1: index += 8; default: throw BridgeError.invalidResponse } }
+    static func readVarint(_ bytes: [UInt8], _ index: inout Int) throws -> UInt64 {
+        var value: UInt64 = 0; var shift: UInt64 = 0
+        while index < bytes.count && shift < 64 {
+            let byte = bytes[index]; index += 1
+            if shift == 63 && byte > 1 { throw BridgeError.invalidResponse }
+            value |= UInt64(byte & 127) << shift
+            if byte & 128 == 0 { return value }; shift += 7
+        }
+        throw BridgeError.invalidResponse
+    }
+    static func skip(_ wire: UInt64, _ data: [UInt8], _ index: inout Int) throws {
+        let count: UInt64
+        switch wire {
+        case 0: _ = try readVarint(data, &index); return
+        case 2: count = try readVarint(data, &index)
+        case 5: count = 4
+        case 1: count = 8
+        default: throw BridgeError.invalidResponse
+        }
+        guard count <= UInt64(data.count - index) else { throw BridgeError.invalidResponse }
+        index += Int(count)
+    }
 }

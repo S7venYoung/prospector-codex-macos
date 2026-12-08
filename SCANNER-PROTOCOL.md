@@ -33,3 +33,19 @@ Firmware parser regression test (from workspace root):
 cc -std=c11 -Wall -Wextra -Werror prospector-zmk-module/tests/scanner_host_protocol_test.c -o /tmp/scanner_host_protocol_test
 /tmp/scanner_host_protocol_test
 ```
+
+
+## Optional KuroCat Studio agent channel
+
+Native app opt-in: `prospector.agentSync` (default false). Requires both background and scanner sync.
+Discover the identifier `s7venyoung__agent_status` with the existing Studio subsystem list.
+This is independent of both the legacy Scanner text protocol and `s7venyoung__codex_metrics`.
+
+Custom CallRequest payload: protobuf `uint32 state = 1; uint32 ttl_ms = 2;`.
+States: idle=0, thinking=1, working=2, waiting=3, done=4, error=5.
+The bridge sends `[0x08, state, 0x10, 0xf0, 0x2e]` (TTL 6000 ms) on changes and every two seconds.
+The custom CallResponse payload must acknowledge `[0x08, 0x01]` (`bool accepted = 1`).
+Only a matching Studio request ID and accepted acknowledgement counts as success;
+notifications and rejected/absent acknowledgements do not. Subsystem index zero is valid.
+The app does not persist AI state in firmware settings or modify keyboard WPM.
+Unsupported legacy firmware is probed with backoff; original quota/dashboard sync remains available.

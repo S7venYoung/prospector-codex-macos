@@ -64,6 +64,7 @@ struct SyncSettingsView: View {
     @AppStorage("cube.deviceEnabled") private var cubeEnabled = true
     @AppStorage("prospector.deviceEnabled") private var prospectorEnabled = true
     @AppStorage("prospector.serialPath") private var prospectorPath = ""
+    @AppStorage("prospector.agentSync") private var agentEnabled = false
     @AppStorage("cube.usbEnabled") private var usb = true
     @AppStorage("cube.wifiEnabled") private var wifi = false
     @AppStorage("cube.serialPath") private var serialPath = ""
@@ -99,8 +100,17 @@ struct SyncSettingsView: View {
 
             Section("扫描仪 · Prospector / ZMK") {
                 Toggle("同步扫描仪", isOn: $prospectorEnabled)
+                    .onChange(of: prospectorEnabled) { _ in model.configureAgent() }
                 if prospectorEnabled {
                     TextField("扫描仪串口（留空自动识别）", text: $prospectorPath)
+                    Toggle("同步小黑猫 AI 状态（Codex）", isOn: $agentEnabled)
+                        .onChange(of: agentEnabled) { _ in model.configureAgent() }
+                    if agentEnabled {
+                        LabeledContent("AI 状态", value: model.agentState.title)
+                        LabeledContent("AI 连接", value: model.agentConnection)
+                        Text("需使用支持 KuroCat AI 的 Studio 固件。开启后持续占用扫描仪串口；使用 DYA 前请先关闭此项。只发送状态，不发送对话内容。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Text("可以与小智 Cube 同时启用。两个 USB 设备必须选择不同串口；扫描仪使用 12500，Cube 使用 115200。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -153,6 +163,14 @@ struct SystemSettingsView: View {
 @MainActor
 final class SyncModel: ObservableObject {
     static let shared = SyncModel()
+    private let prospectorBridge = ProspectorSerialBridge()
+    private let agentQueue = DispatchQueue(label: "dev.s7venyoung.agent-activity", qos: .utility)
+    private lazy var agentService = AgentActivityService(bridge: prospectorBridge)
+    private var agentTimer: Timer?
+    private var agentPolling = false
+    private var agentVersion = 0
+    @Published var agentState: CodexAgentState = .idle
+    @Published var agentConnection = "已关闭"
     private let queue = DispatchQueue(label: "dev.s7venyoung.cube-sync", qos: .utility)
     @Published var status = "未连接"
     @Published var cubeStatus = "等待同步"
@@ -163,6 +181,7 @@ final class SyncModel: ObservableObject {
     private var configuredInterval: Int?
 
     func configure(enabled: Bool, seconds: Int) {
+        configureAgent()
         let normalizedSeconds = min(60, max(15, seconds))
         if enabled, configuredInterval == normalizedSeconds, timer != nil {
             return
@@ -183,6 +202,48 @@ final class SyncModel: ObservableObject {
         configuredInterval = nil
     }
 
+    private func agentConfiguration() -> AgentSyncConfiguration {
+        let settings = UserDefaults.standard
+        let background = settings.object(forKey: "prospector.autoSync") == nil || settings.bool(forKey: "prospector.autoSync")
+        let scanner = settings.object(forKey: "prospector.deviceEnabled") == nil || settings.bool(forKey: "prospector.deviceEnabled")
+        let cube = settings.object(forKey: "cube.deviceEnabled") == nil || settings.bool(forKey: "cube.deviceEnabled")
+        var excluding = Set<String>()
+        if let path = SerialTransportGate.cubePath { excluding.insert(path) }
+        if cube {
+            let path = (settings.string(forKey: "cube.serialPath") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !path.isEmpty { excluding.insert(path) }
+        }
+        return AgentSyncConfiguration(enabled: background && scanner && settings.bool(forKey: "prospector.agentSync"),
+            selectedPath: settings.string(forKey: "prospector.serialPath") ?? "", excludingPaths: excluding)
+    }
+    func configureAgent() {
+        agentTimer?.invalidate(); agentTimer = nil
+        agentVersion += 1
+        let config = agentConfiguration(), service = agentService
+        if !config.enabled {
+            agentState = .idle; agentConnection = "已关闭"
+            agentQueue.async { _ = service.poll(config) }
+            return
+        }
+        pollAgent()
+        agentTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.pollAgent() }
+        }
+    }
+    private func pollAgent() {
+        guard !agentPolling else { return }
+        agentPolling = true
+        let config = agentConfiguration(), service = agentService, version = agentVersion
+        agentQueue.async {
+            let result = service.poll(config)
+            DispatchQueue.main.async {
+                self.agentPolling = false
+                guard self.agentVersion == version else { return }
+                self.agentState = result.state; self.agentConnection = result.connection
+            }
+        }
+    }
+
     func syncNow() {
         guard !syncing else { return }
         syncing = true
@@ -194,11 +255,13 @@ final class SyncModel: ObservableObject {
         let cubePath = (settings.string(forKey: "cube.serialPath") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         cubeStatus = cubeEnabled ? "正在同步…" : "已停用"
         prospectorStatus = prospectorEnabled ? "正在同步…" : "已停用"
+        let bridge = prospectorBridge
         queue.async {
             let metrics = OfficialQuotaReader.shared.read()
             let system = SystemMetricsReader.read()
             DispatchQueue.main.async { self.systemMetrics = system }
             if !cubeEnabled { CubeBridge.shared.disconnect() }
+            if !prospectorEnabled { bridge.disconnect() }
             MultiDeviceSync.run(cubeEnabled: cubeEnabled, prospectorEnabled: prospectorEnabled, cube: {
                 let excluded: Set<String> = prospectorEnabled && !prospectorPath.isEmpty ? [prospectorPath] : []
                 return try CubeBridge.shared.sync(metrics, system: system, excludingPaths: excluded)
@@ -208,9 +271,16 @@ final class SyncModel: ObservableObject {
                     if !cubePath.isEmpty { excluded.insert(cubePath) }
                     if let identified = CubeBridge.shared.identifiedSerialPath { excluded.insert(identified) }
                 }
-                try ProspectorSerialBridge().connectAndSync(metrics, system: system,
-                    selectedPath: prospectorPath, excludingPaths: excluded)
-                return "USB"
+                func aiEnabled() -> Bool {
+                    let background = settings.object(forKey: "prospector.autoSync") == nil || settings.bool(forKey: "prospector.autoSync")
+                    let scanner = settings.object(forKey: "prospector.deviceEnabled") == nil || settings.bool(forKey: "prospector.deviceEnabled")
+                    return background && scanner && settings.bool(forKey: "prospector.agentSync")
+                }
+                let result = try bridge.connectAndSync(metrics, system: system,
+                    selectedPath: prospectorPath, excludingPaths: excluded, keepAlive: aiEnabled())
+                // A slow quota/Cube sync may have started before the user switched AI off.
+                if !aiEnabled() { bridge.disconnect() }
+                return result
             }, report: { device, result in
                 let message: String
                 switch result {

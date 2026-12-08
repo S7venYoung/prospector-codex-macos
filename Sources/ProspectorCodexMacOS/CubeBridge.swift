@@ -28,7 +28,9 @@ final class CubeBridge {
     private var connectedPath: String?
     private var lastIdentifiedPath: String?
     var identifiedSerialPath: String? { connectedPath ?? lastIdentifiedPath }
-    func disconnect() { serial = nil; connectedPath = nil }
+    func disconnect() { SerialTransportGate.access {
+        serial = nil; connectedPath = nil; SerialTransportGate.setCubePath(nil)
+    } }
 
     func sync(_ metrics: CodexMetrics, system: SystemMetrics? = nil, excludingPaths: Set<String> = []) throws -> String {
         let settings = UserDefaults.standard
@@ -40,26 +42,30 @@ final class CubeBridge {
         var failures: [String] = []
         if settings.object(forKey: "cube.usbEnabled") == nil || settings.bool(forKey: "cube.usbEnabled") {
             do {
-                let port = try usbPort(excludingPaths: excludingPaths)
-                try port.write(CubeProtocol.frame(metrics, version: port.protocolVersion))
-                _ = try port.waitLine(timeout: 3) { $0 == "OK" }
-                if port.supportsHostMetrics {
-                    try port.write(hostFrame)
-                    let reply = try port.waitLine(timeout: 3) { $0 == "OK" || $0 == "ERR" }
-                    guard reply == "OK" else { throw BridgeError.serial("Cube 拒绝系统信息") }
-                }
-                successes.append("USB")
-                // Pairing is only available over the locally connected cable.
-                try port.write("PAIR\n")
-                if let pair = try? port.waitLine(timeout: 2, matching: { $0.hasPrefix("CUBE-PAIR ") }) {
-                    let parts = pair.split(separator: " ")
-                    if parts.count == 3, parts[2].count == 32 {
-                        if parts[1] != "0.0.0.0" { settings.set(String(parts[1]), forKey: "cube.wifiHost") }
-                        settings.set(String(parts[2]), forKey: "cube.wifiToken")
+                try SerialTransportGate.access {
+                    var excluded = excludingPaths
+                    if let path = SerialTransportGate.prospectorPath { excluded.insert(path) }
+                    let port = try usbPort(excludingPaths: excluded)
+                    try port.write(CubeProtocol.frame(metrics, version: port.protocolVersion))
+                    _ = try port.waitLine(timeout: 3) { $0 == "OK" }
+                    if port.supportsHostMetrics {
+                        try port.write(hostFrame)
+                        let reply = try port.waitLine(timeout: 3) { $0 == "OK" || $0 == "ERR" }
+                        guard reply == "OK" else { throw BridgeError.serial("Cube 拒绝系统信息") }
+                    }
+                    successes.append("USB")
+                    // Pairing is only available over the locally connected cable.
+                    try port.write("PAIR\n")
+                    if let pair = try? port.waitLine(timeout: 2, matching: { $0.hasPrefix("CUBE-PAIR ") }) {
+                        let parts = pair.split(separator: " ")
+                        if parts.count == 3, parts[2].count == 32 {
+                            if parts[1] != "0.0.0.0" { settings.set(String(parts[1]), forKey: "cube.wifiHost") }
+                            settings.set(String(parts[2]), forKey: "cube.wifiToken")
+                        }
                     }
                 }
             } catch {
-                serial = nil; connectedPath = nil
+                disconnect()
                 failures.append("USB: \(error.localizedDescription)")
             }
         } else { disconnect() }
@@ -107,6 +113,7 @@ final class CubeBridge {
                 }
                 lastIdentifiedPath = path
                 serial = port; connectedPath = path
+                SerialTransportGate.setCubePath(path)
                 return port
             } catch { continue }
         }
