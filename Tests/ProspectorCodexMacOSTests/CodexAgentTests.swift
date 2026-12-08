@@ -81,6 +81,7 @@ private final class AgentTestTransport: ProspectorTransport {
     var legacy = false
     var subsystems: [String: UInt32] = [AgentStatusProtocol.identifier: 0]
     var accepted = true
+    var nestedStatus = false
     var payloads: [[UInt8]] = []
     var text: [String] = []
     var responses: [[UInt8]] = []
@@ -101,7 +102,8 @@ private final class AgentTestTransport: ProspectorTransport {
         let answer: [UInt8]
         if let call = try? Proto.child(field: 2, in: custom) {
             payloads.append(try Proto.child(field: 2, in: call))
-            answer = Proto.field(2, bytes: Proto.field(2, bytes: accepted ? [8, 1] : [8, 0]))
+            let ack: [UInt8] = accepted ? [8, 1] : [8, 0]
+            answer = Proto.field(2, bytes: Proto.field(2, bytes: nestedStatus ? Proto.field(1, bytes: ack) : ack))
         } else {
             let entries = subsystems.sorted { $0.key < $1.key }.flatMap { name, index -> [UInt8] in
                 let info = (index == 0 ? [] : Proto.field(1, value: UInt64(index))) + Proto.field(2, bytes: Array(name.utf8))
@@ -177,6 +179,24 @@ final class AgentTransportTests: XCTestCase {
         XCTAssertEqual(try Proto.unsigned(field: 5, in: body), 59)
         XCTAssertEqual(try Proto.unsigned(field: 6, in: body), 280_800)
         XCTAssertNil(bridge.identifiedSerialPath)
+    }
+    func testWeatherUsesSeparateMessageAndHonorsRejection() throws {
+        let transport = AgentTestTransport()
+        transport.subsystems = ["s7venyoung__codex_metrics": 0]
+        // Metrics and weather both return Response.status, which wraps bool ok.
+        transport.accepted = true
+        let bridge = ProspectorSerialBridge(availablePorts: { [self.path] }, makePort: { _ in transport })
+        // This fixture uses the agent's flat acknowledgement, so it must be rejected.
+        XCTAssertThrowsError(try bridge.syncWeather(.init(kind: 4, temperatureDeciC: -70,
+            isDay: true, observedAt: Date()), selectedPath: path))
+        let body = try Proto.child(field: 2, in: XCTUnwrap(transport.payloads.first))
+        XCTAssertEqual(try Proto.unsigned(field: 1, in: body), 4)
+        XCTAssertEqual(try Proto.unsigned(field: 2, in: body), 930)
+        XCTAssertNil(bridge.identifiedSerialPath)
+        transport.nestedStatus = true
+        XCTAssertNoThrow(try bridge.syncWeather(.init(kind: 4, temperatureDeciC: -70, isDay: true, observedAt: Date()), selectedPath: path))
+        transport.accepted = false
+        XCTAssertThrowsError(try bridge.syncWeather(.disabled, selectedPath: path))
     }
     func testMalformedProtobufDoesNotHangOrOverflow() {
         XCTAssertTrue(Proto.children(field: 1, in: [15]).isEmpty)

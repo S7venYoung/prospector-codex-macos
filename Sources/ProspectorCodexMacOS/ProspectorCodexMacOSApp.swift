@@ -35,8 +35,9 @@ struct ProspectorMacOSApp: App {
 private enum SettingsSection: String, CaseIterable, Identifiable {
     case sync = "同步"
     case system = "系统信息"
+    case weather = "天气窗景"
     var id: String { rawValue }
-    var icon: String { self == .sync ? "arrow.triangle.2.circlepath" : "cpu" }
+    var icon: String { self == .sync ? "arrow.triangle.2.circlepath" : self == .weather ? "cloud.sun" : "cpu" }
 }
 
 struct ProspectorSettingsView: View {
@@ -52,6 +53,7 @@ struct ProspectorSettingsView: View {
             switch section ?? .sync {
             case .sync: SyncSettingsView()
             case .system: SystemSettingsView()
+            case .weather: WeatherSettingsView()
             }
         }
     }
@@ -164,6 +166,7 @@ struct SystemSettingsView: View {
 final class SyncModel: ObservableObject {
     static let shared = SyncModel()
     private let prospectorBridge = ProspectorSerialBridge()
+    lazy var weather = WeatherModel(bridge: prospectorBridge)
     private let agentQueue = DispatchQueue(label: "dev.s7venyoung.agent-activity", qos: .utility)
     private lazy var agentService = AgentActivityService(bridge: prospectorBridge)
     private var agentTimer: Timer?
@@ -217,6 +220,7 @@ final class SyncModel: ObservableObject {
             selectedPath: settings.string(forKey: "prospector.serialPath") ?? "", excludingPaths: excluding)
     }
     func configureAgent() {
+        weather.configure()
         agentTimer?.invalidate(); agentTimer = nil
         agentVersion += 1
         let config = agentConfiguration(), service = agentService

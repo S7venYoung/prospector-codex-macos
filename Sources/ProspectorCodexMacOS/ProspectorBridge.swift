@@ -130,6 +130,31 @@ final class ProspectorSerialBridge: @unchecked Sendable {
         }
     }
 
+    func syncWeather(_ weather: WindowWeather, selectedPath: String = "", excludingPaths: Set<String> = []) throws {
+        try SerialTransportGate.access {
+            do {
+                try connection(selectedPath: selectedPath, excludingPaths: excludingPaths)
+                defer { if !UserDefaults.standard.bool(forKey: "prospector.agentSync") { disconnect() } }
+                guard let index = capabilities[subsystemIdentifier], !scanner else {
+                    throw BridgeError.serial("此固件不支持天气窗景，请更新扫描仪固件")
+                }
+                try requestWeather(weather, index: index)
+            } catch { disconnect(); throw error }
+        }
+    }
+    private func requestWeather(_ weather: WindowWeather, index: UInt32) throws {
+        let request = Proto.field(1, value: UInt64(index)) + Proto.field(2, bytes: weather.payload())
+        let response = try call(custom: Proto.field(2, bytes: request))
+        let body = try Proto.child(field: 1, in: response)
+        let custom = try Proto.child(field: 100, in: body)
+        let result = try Proto.child(field: 2, in: custom)
+        let payload = try Proto.child(field: 2, in: result)
+        let status = try Proto.child(field: 1, in: payload)
+        guard (try? Proto.unsigned(field: 1, in: status)) == 1 else {
+            throw BridgeError.serial("此固件未接受天气数据，请更新扫描仪固件")
+        }
+    }
+
     func stopAgent() {
         SerialTransportGate.access {
             if port != nil, let index = capabilities[AgentStatusProtocol.identifier] {

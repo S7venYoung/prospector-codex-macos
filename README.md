@@ -103,3 +103,14 @@ AI 无需有效额度或 API Key；仅支持 AI 的固件会明确显示“AI �
 验证包含事件生命周期、半行写入、文件替换、陈旧状态、多会话优先级、
 实际 Studio 编解码、子系统索引 0、连接复用、拒绝响应、旧协议兼容及心跳/关闭行为。
 测试通过不代表实机串口、屏幕动画已验收。
+
+## KuroCat weather window
+
+Enable Weather Window in the native app, search and select a city, and leave
+background/scanner sync enabled. The app requests Open-Meteo current temperature,
+WMO weather code and local day/night every 15 minutes (no location permission or
+API key). Observations are sent independently of Codex quotas using the existing
+Studio metrics subsystem. Data older than one hour is marked stale on the screen.
+Weather sync is opt-in; disable both weather and AI sync before opening DYA.
+Weather data by [Open-Meteo](https://open-meteo.com/), CC BY 4.0; free hosted API
+for non-commercial use. City search data is supplied through its geocoding API.
