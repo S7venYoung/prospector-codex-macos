@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -19,7 +19,7 @@ jobs:
       - name: Build
         run: swift build -c release
 
-      - name: Test metrics and Cube protocol
+      - name: Test metrics, devices and KuroCat activity
         run: swift test
 
       - name: Package macOS application

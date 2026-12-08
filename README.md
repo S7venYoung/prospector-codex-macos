@@ -71,3 +71,46 @@ CPU 使用 Mach 计数差值，首次采样未知；RAM 为 active+wired+compres
 Cube 同步复用现有 CPU/RAM/温度采集结果，使用与 Nano 相同的 18 字节 host_metrics。USB 经 CAPSHOST 探测能力后发送 HOST1 十六进制帧；Wi-Fi 经已有配对令牌的 /v1/codex 接口发送同一帧。保持原 CODEX2/3 额度同步。旧 Cube 的 USB 不发送新增帧，Wi-Fi 仅对 HTTP 400 回退额度帧，不掩盖认证或网络错误。
 
 需同时更新 codex/xingzhi-cube-dongle 的 Cube 主控，以及 zmk-esp32-cube 分支的键盘固件（左猫咪、右系统信息）。电脑采集频率维持现有设置，Cube 每秒刷新键盘，90 秒无新电脑数据后显示未知。未新增时间、天气或采集器。
+
+
+## KuroCat AI 联动（原生上位机）
+
+此功能直接集成在本仓库的 Swift 菜单栏应用中。设置 → 同步 → 扫描仪，开启
+**同步小黑猫 AI 状态（Codex）**。默认关闭；同时需要启用后台同步和扫描仪同步。
+配套 MS2 固件需提供 `s7venyoung__agent_status`，例如
+`zmk-prospector/codex/kblade-scanner-twelve-themes` 的 `dfeb9f6` 或后续版本，
+在 DYA 中选择 KUROCAT（主题值 12）。
+
+读取本机 `~/.codex/sessions` 的 JSONL 事件：开始/推理 → 思考，工具调用 → 执行，
+明确的 `request_user_input` 调用 → 等待确认，任务完成/最终消息 → 完成，
+明确失败 → 错误，中止/过期 → 空闲。这是 Codex 本地事件推断；没有自动接入
+Claude/Cursor 等其他客户端，也不会把真实 WPM 改成虚构的 AI 打字速度。
+多会话同时运行时，等待确认和执行中的会话优先于后台已完成会话。
+无新事件的思考/执行状态在两分钟后过期，完成保持八秒，错误十五秒，等待确认三十分钟。
+
+每 0.5 秒读取状态，最多每两秒发送一次心跳；新文件每五秒发现一次。
+文件只读取最后 128 KiB，每轮最多 2 MiB，并设处理时间预算。
+只缓存状态、时间和文件元信息，不保留会话文字，不发送提示词、工具参数或回复。
+原有额度读取、15/30/60 秒同步、Cube USB/Wi-Fi、配对设置、键盘系统信息均沿用原实现。
+Cube HTTP 请求不会阻塞 AI 读取和心跳；串口打开、探测、写入由同一传输锁串行处理，
+自动排除已连接的另一个设备端口。
+
+AI 开启后复用扫描仪的 Studio 串口连接。关闭此开关会尽力发送空闲状态并释放串口；
+使用 DYA 前先关闭此项。应用退出、断连或停止心跳后，固件六秒内回退至正常 WPM 动画。
+旧版文本扫描仪和不支持 AI 的 Studio 固件不会收到 AI 状态包，仍可使用原有同步。
+AI 无需有效额度或 API Key；仅支持 AI 的固件会明确显示“AI 通道就绪”。
+
+验证包含事件生命周期、半行写入、文件替换、陈旧状态、多会话优先级、
+实际 Studio 编解码、子系统索引 0、连接复用、拒绝响应、旧协议兼容及心跳/关闭行为。
+测试通过不代表实机串口、屏幕动画已验收。
+
+## KuroCat weather window
+
+Enable Weather Window in the native app, search and select a city, and leave
+background/scanner sync enabled. The app requests Open-Meteo current temperature,
+WMO weather code and local day/night every 15 minutes (no location permission or
+API key). Observations are sent independently of Codex quotas using the existing
+Studio metrics subsystem. Data older than one hour is marked stale on the screen.
+Weather sync is opt-in; disable both weather and AI sync before opening DYA.
+Weather data by [Open-Meteo](https://open-meteo.com/), CC BY 4.0; free hosted API
+for non-commercial use. City search data is supplied through its geocoding API.
