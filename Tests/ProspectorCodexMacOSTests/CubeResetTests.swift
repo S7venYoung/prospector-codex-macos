@@ -12,7 +12,9 @@ final class CubeResetTests: XCTestCase {
                        "CODEX4 13 23 123 0 120 1704067200 28800 1704672000 28800\n")
         XCTAssertEqual(CubeProtocol.frame(metrics, version: 3, timeZone: zone),
                        "CODEX3 13 23 123 0 120 1704067200 28800\n")
-        metrics.weekUsedPercent = nil
-        XCTAssertTrue(CubeProtocol.frame(metrics, version: 4, timeZone: zone).hasSuffix(" -1 0\n"))
+        var unknownWeekly = CodexMetrics(usedPercent: 87, weekUsedPercent: nil, totalTokens: 123,
+                                        resetInMinutes: 10, updatedAt: 1704060000)
+        unknownWeekly.secondaryResetAt = 1704672000
+        XCTAssertTrue(CubeProtocol.frame(unknownWeekly, version: 4, timeZone: zone).hasSuffix(" -1 0\n"))
     }
 }
