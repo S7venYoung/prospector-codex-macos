@@ -2,6 +2,9 @@ import Foundation
 import Darwin
 
 enum CubeProtocol {
+    static func clockFrame(now: Date = Date(), timeZone: TimeZone = .current) -> String {
+        "CLOCK1 \(Int64(now.timeIntervalSince1970)) \(timeZone.secondsFromGMT(for: now))\n"
+    }
     static func frame(_ metrics: CodexMetrics, version: Int = 2, timeZone: TimeZone = .current) -> String {
         let left = metrics.usedPercent.map { max(0, min(100, 100 - $0)) } ?? -1
         let week = metrics.weekUsedPercent.map { max(0, min(100, 100 - $0)) } ?? -1
@@ -55,6 +58,13 @@ final class CubeBridge {
                         guard reply == "OK" else { throw BridgeError.serial("Cube 拒绝系统信息") }
                     }
                     successes.append("USB")
+                    if port.supportsClock {
+                        do {
+                            try port.write(CubeProtocol.clockFrame())
+                            let reply = try port.waitLine(timeout: 3) { $0 == "OK" || $0 == "ERR" }
+                            guard reply == "OK" else { throw BridgeError.serial("Cube 拒绝时间数据") }
+                        } catch { weatherWarnings.append("USB 时间同步失败") }
+                    }
                 if port.supportsWeather, let weatherFrame {
                     do {
                         try port.write(weatherFrame)
@@ -85,6 +95,10 @@ final class CubeBridge {
                 try sendWiFi(hostFrame, host: settings.string(forKey: "cube.wifiHost") ?? "",
                              token: settings.string(forKey: "cube.wifiToken") ?? "", fallback: frame)
                 successes.append("Wi-Fi")
+                do {
+                    try sendWiFi(CubeProtocol.clockFrame(), host: settings.string(forKey: "cube.wifiHost") ?? "",
+                                 token: settings.string(forKey: "cube.wifiToken") ?? "", ignoreUnsupported: true)
+                } catch { weatherWarnings.append("Wi-Fi 时间同步失败") }
                 if let weatherFrame {
                     do {
                         try sendWiFi(weatherFrame, host: settings.string(forKey: "cube.wifiHost") ?? "",
@@ -128,6 +142,8 @@ final class CubeBridge {
                 lastIdentifiedPath = path
                 try port.write("CAPSWEATHER\n")
                 port.supportsWeather = (try? port.waitLine(timeout: 1, matching: { $0 == "CUBE-WEATHER/1" })) != nil
+                try port.write("CAPSCLOCK\n")
+                port.supportsClock = (try? port.waitLine(timeout: 1, matching: { $0 == "CUBE-CLOCK/1" })) != nil
                 serial = port; connectedPath = path
                 SerialTransportGate.setCubePath(path)
                 return port
@@ -183,6 +199,7 @@ private final class CubeSerialPort {
     var protocolVersion = 2
     var supportsHostMetrics = false
     var supportsWeather = false
+    var supportsClock = false
     private let fd: Int32
     private var input: [UInt8] = []
     private var lines: [String] = []
