@@ -11,4 +11,12 @@ final class CubeClockTests: XCTestCase {
         let summer = Date(timeIntervalSince1970: 1719792000)
         XCTAssertEqual(CubeProtocol.clockFrame(now: summer, timeZone: zone), "CLOCK1 1719792000 -14400\n")
     }
+    func testScannerClockWrapAndTimezone() throws {
+        let date = Date(timeIntervalSince1970: 1704067200)
+        for (offset, expected) in [(28800, 28800), (-18000, 68400)] {
+            let payload = ProspectorSerialBridge.clockPayload(now: date, timeZone: TimeZone(secondsFromGMT: offset)!)
+            let body = try Proto.child(field: 3, in: payload)
+            XCTAssertEqual(try Proto.unsigned(field: 1, in: body), UInt64(expected))
+        }
+    }
 }

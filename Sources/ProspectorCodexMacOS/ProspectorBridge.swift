@@ -138,9 +138,19 @@ final class ProspectorSerialBridge: @unchecked Sendable {
                 guard let index = capabilities[subsystemIdentifier], !scanner else {
                     throw BridgeError.serial("此固件不支持天气窗景，请更新扫描仪固件")
                 }
+                try? requestClock(index: index)
                 try requestWeather(weather, index: index)
             } catch { disconnect(); throw error }
         }
+    }
+    static func clockPayload(now: Date = Date(), timeZone: TimeZone = .current) -> [UInt8] {
+        let localEpoch = Int64(now.timeIntervalSince1970) + Int64(timeZone.secondsFromGMT(for: now))
+        let seconds = (localEpoch % 86400 + 86400) % 86400
+        return Proto.field(3, bytes: Proto.field(1, value: UInt64(seconds)))
+    }
+    private func requestClock(index: UInt32) throws {
+        let request = Proto.field(1, value: UInt64(index)) + Proto.field(2, bytes: Self.clockPayload())
+        _ = try call(custom: Proto.field(2, bytes: request))
     }
     private func requestWeather(_ weather: WindowWeather, index: UInt32) throws {
         let request = Proto.field(1, value: UInt64(index)) + Proto.field(2, bytes: weather.payload())
@@ -188,6 +198,7 @@ final class ProspectorSerialBridge: @unchecked Sendable {
             sent = true
         }
         if let index = list[subsystemIdentifier] {
+            try? requestClock(index: index)
             try requestMetrics(subsystemIndex: index, metrics: metrics)
             sent = true
         }

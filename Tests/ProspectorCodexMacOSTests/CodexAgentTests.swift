@@ -173,7 +173,7 @@ final class AgentTransportTests: XCTestCase {
             resetInMinutes: 138, updatedAt: 1_800_000_000)
         value.secondaryResetAt = 1_800_280_800
         XCTAssertEqual(try bridge.connectAndSync(value, selectedPath: path), "USB")
-        let body = try Proto.child(field: 1, in: XCTUnwrap(transport.payloads.first))
+        let body = try Proto.child(field: 1, in: XCTUnwrap(transport.payloads.last))
         XCTAssertEqual(try Proto.unsigned(field: 1, in: body), 28)
         XCTAssertEqual(try Proto.unsigned(field: 4, in: body), 138)
         XCTAssertEqual(try Proto.unsigned(field: 5, in: body), 59)
@@ -189,7 +189,7 @@ final class AgentTransportTests: XCTestCase {
         // This fixture uses the agent's flat acknowledgement, so it must be rejected.
         XCTAssertThrowsError(try bridge.syncWeather(.init(kind: 4, temperatureDeciC: -70,
             isDay: true, observedAt: Date()), selectedPath: path))
-        let body = try Proto.child(field: 2, in: XCTUnwrap(transport.payloads.first))
+        let body = try Proto.child(field: 2, in: XCTUnwrap(transport.payloads.last))
         XCTAssertEqual(try Proto.unsigned(field: 1, in: body), 4)
         XCTAssertEqual(try Proto.unsigned(field: 2, in: body), 930)
         XCTAssertNil(bridge.identifiedSerialPath)
