@@ -30,7 +30,8 @@ final class CubeBridge {
     var identifiedSerialPath: String? { connectedPath ?? lastIdentifiedPath }
     func disconnect() { serial = nil; connectedPath = nil }
 
-    func sync(_ metrics: CodexMetrics, system: SystemMetrics? = nil, excludingPaths: Set<String> = []) throws -> String {
+    func sync(_ metrics: CodexMetrics, system: SystemMetrics? = nil, weatherFrame: String? = nil,
+              excludingPaths: Set<String> = []) throws -> String {
         let settings = UserDefaults.standard
         let frame = CubeProtocol.frame(metrics)
         hostSequence &+= 1
@@ -38,6 +39,7 @@ final class CubeBridge {
                                                sequence: hostSequence)
         var successes: [String] = []
         var failures: [String] = []
+        var weatherWarnings: [String] = []
         if settings.object(forKey: "cube.usbEnabled") == nil || settings.bool(forKey: "cube.usbEnabled") {
             do {
                 let port = try usbPort(excludingPaths: excludingPaths)
@@ -49,6 +51,13 @@ final class CubeBridge {
                     guard reply == "OK" else { throw BridgeError.serial("Cube 拒绝系统信息") }
                 }
                 successes.append("USB")
+                if port.supportsWeather, let weatherFrame {
+                    do {
+                        try port.write(weatherFrame)
+                        let reply = try port.waitLine(timeout: 3) { $0 == "OK" || $0 == "ERR" }
+                        guard reply == "OK" else { throw BridgeError.serial("Cube 拒绝天气数据") }
+                    } catch { weatherWarnings.append("USB 天气同步失败") }
+                }
                 // Pairing is only available over the locally connected cable.
                 try port.write("PAIR\n")
                 if let pair = try? port.waitLine(timeout: 2, matching: { $0.hasPrefix("CUBE-PAIR ") }) {
@@ -71,13 +80,20 @@ final class CubeBridge {
                 try sendWiFi(hostFrame, host: settings.string(forKey: "cube.wifiHost") ?? "",
                              token: settings.string(forKey: "cube.wifiToken") ?? "", fallback: frame)
                 successes.append("Wi-Fi")
+                if let weatherFrame {
+                    do {
+                        try sendWiFi(weatherFrame, host: settings.string(forKey: "cube.wifiHost") ?? "",
+                                     token: settings.string(forKey: "cube.wifiToken") ?? "", ignoreUnsupported: true)
+                    } catch { weatherWarnings.append("Wi-Fi 天气同步失败") }
+                }
             } catch { failures.append("Wi-Fi: \(error.localizedDescription)") }
         }
         guard !successes.isEmpty else {
             throw BridgeError.serial(failures.isEmpty ? "请启用 USB 或 Wi-Fi 同步" : failures.joined(separator: "；"))
         }
         let warning = failures.isEmpty ? "" : "（另一通道未连接）"
-        return successes.joined(separator: " + ") + warning
+        let weatherWarning = weatherWarnings.isEmpty ? "" : "（" + weatherWarnings.joined(separator: "，") + "）"
+        return successes.joined(separator: " + ") + warning + weatherWarning
     }
 
     private func usbPort(excludingPaths: Set<String>) throws -> CubeSerialPort {
@@ -106,6 +122,10 @@ final class CubeBridge {
                     port.supportsHostMetrics = reply == "CUBE-HOST-METRICS/1"
                 }
                 lastIdentifiedPath = path
+                try port.write("CAPSWEATHER\n")
+                port.supportsWeather = (try? port.waitLine(timeout: 1, matching: {
+                    $0 == "CUBE-WEATHER/1"
+                })) != nil
                 serial = port; connectedPath = path
                 return port
             } catch { continue }
@@ -113,7 +133,8 @@ final class CubeBridge {
         throw BridgeError.serial("未发现新版 Cube；请检查固件和 115200 波特率串口")
     }
 
-    private func sendWiFi(_ frame: String, host: String, token: String, fallback: String? = nil) throws {
+    private func sendWiFi(_ frame: String, host: String, token: String, fallback: String? = nil,
+                          ignoreUnsupported: Bool = false) throws {
         let host = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let pieces = host.split(separator: ".", omittingEmptySubsequences: false)
         guard pieces.count == 4, pieces.allSatisfy({ Int($0).map { (0...255).contains($0) } ?? false }),
@@ -138,6 +159,7 @@ final class CubeBridge {
         task.resume()
         if semaphore.wait(timeout: .now() + 5) == .timedOut { task.cancel(); throw BridgeError.serial("Wi-Fi 同步超时") }
         let (success, error, status) = result.get()
+        if status == 400 && ignoreUnsupported { return }
         if status == 400, let fallback {
             // Only a syntax rejection permits fallback; never mask auth/network failures.
             return try sendWiFi(fallback, host: host, token: token)
@@ -158,6 +180,7 @@ private final class HTTPResult {
 private final class CubeSerialPort {
     var protocolVersion = 2
     var supportsHostMetrics = false
+    var supportsWeather = false
     private let fd: Int32
     private var input: [UInt8] = []
     private var lines: [String] = []

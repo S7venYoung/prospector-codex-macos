@@ -123,6 +123,8 @@ struct SyncSettingsView: View {
 
 struct SystemSettingsView: View {
     @ObservedObject private var model = SyncModel.shared
+    @AppStorage("cube.syncWeather") private var syncWeather = false
+    @AppStorage("cube.weatherCity") private var weatherCity = ""
 
     private func percent(_ value: Int?) -> String {
         value.map { "\($0)%" } ?? "--"
@@ -136,6 +138,12 @@ struct SystemSettingsView: View {
                 LabeledContent("CPU 温度", value: model.systemMetrics.cpuTemperatureDeciC.map {
                     String(format: "%.1f°C", Double($0) / 10)
                 } ?? "--°C")
+            }
+            Section("Cube 窗外天气") {
+                Toggle("同步天气和气温", isOn: $syncWeather)
+                TextField("城市（例如 Shanghai）", text: $weatherCity)
+                Text("开启后按所填城市查询，15 分钟更新一次。天气数据由 Open-Meteo 提供（CC BY 4.0）。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section {
                 Text("随后台同步刷新，并发送到支持系统信息主题的键盘。CPU 首次采样或传感器不可用时显示 --。")
@@ -197,11 +205,13 @@ final class SyncModel: ObservableObject {
         queue.async {
             let metrics = OfficialQuotaReader.shared.read()
             let system = SystemMetricsReader.read()
+            let weatherFrame = cubeEnabled ? CubeWeatherReader.shared.frame() : nil
             DispatchQueue.main.async { self.systemMetrics = system }
             if !cubeEnabled { CubeBridge.shared.disconnect() }
             MultiDeviceSync.run(cubeEnabled: cubeEnabled, prospectorEnabled: prospectorEnabled, cube: {
                 let excluded: Set<String> = prospectorEnabled && !prospectorPath.isEmpty ? [prospectorPath] : []
-                return try CubeBridge.shared.sync(metrics, system: system, excludingPaths: excluded)
+                return try CubeBridge.shared.sync(metrics, system: system, weatherFrame: weatherFrame,
+                                                  excludingPaths: excluded)
             }, prospector: {
                 var excluded = Set<String>()
                 if cubeEnabled {
