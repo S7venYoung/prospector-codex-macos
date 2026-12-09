@@ -89,6 +89,7 @@ struct SyncSettingsView: View {
 
             Section("小智 Cube · USB / Wi-Fi") {
                 Toggle("同步小智 Cube", isOn: $cubeEnabled)
+                    .onChange(of: cubeEnabled) { _ in model.weather.configure() }
                 if cubeEnabled {
                     Toggle("USB 同步（优先）", isOn: $usb)
                     TextField("串口路径（留空自动识别）", text: $serialPath)
@@ -260,6 +261,7 @@ final class SyncModel: ObservableObject {
         cubeStatus = cubeEnabled ? "正在同步…" : "已停用"
         prospectorStatus = prospectorEnabled ? "正在同步…" : "已停用"
         let bridge = prospectorBridge
+        let weatherFrame = cubeEnabled ? weather.cubeFrame() : nil
         queue.async {
             let metrics = OfficialQuotaReader.shared.read()
             let system = SystemMetricsReader.read()
@@ -268,7 +270,7 @@ final class SyncModel: ObservableObject {
             if !prospectorEnabled { bridge.disconnect() }
             MultiDeviceSync.run(cubeEnabled: cubeEnabled, prospectorEnabled: prospectorEnabled, cube: {
                 let excluded: Set<String> = prospectorEnabled && !prospectorPath.isEmpty ? [prospectorPath] : []
-                return try CubeBridge.shared.sync(metrics, system: system, excludingPaths: excluded)
+                return try CubeBridge.shared.sync(metrics, system: system, weatherFrame: weatherFrame, excludingPaths: excluded)
             }, prospector: {
                 var excluded = Set<String>()
                 if cubeEnabled {

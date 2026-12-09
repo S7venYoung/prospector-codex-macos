@@ -33,6 +33,12 @@ struct WindowWeather: Equatable, Sendable {
             + Proto.field(3, value: isDay ? 1 : 0) + Proto.field(4, value: age)
         return Proto.field(2, bytes: body)
     }
+    func cubeFrame(now: Date = Date()) -> String? {
+        let age = now.timeIntervalSince(observedAt)
+        guard kind <= 6, (-800...600).contains(temperatureDeciC), age.isFinite,
+              age >= -300, age <= 604800 else { return nil }
+        return "WEATHER1 \(kind) \(temperatureDeciC + 1000) \(isDay ? 1 : 0) \(max(0, Int(age)))\n"
+    }
     static let disabled = WindowWeather(kind: 0, temperatureDeciC: 0, isDay: true, observedAt: Date())
 }
 enum WeatherAPI {
@@ -106,10 +112,18 @@ enum WeatherAPI {
         UserDefaults.standard.set(try? JSONEncoder().encode(value), forKey: "prospector.weatherCity")
         configure()
     }
+    func cubeFrame() -> String? {
+        let d = UserDefaults.standard
+        guard d.bool(forKey: "prospector.weatherSync"), city != nil else {
+            return WindowWeather.disabled.cubeFrame()
+        }
+        return cached?.cubeFrame()
+    }
     private var enabled: Bool {
         let d = UserDefaults.standard
         return d.bool(forKey: "prospector.weatherSync") && (d.object(forKey: "prospector.autoSync") == nil || d.bool(forKey: "prospector.autoSync")) &&
-            (d.object(forKey: "prospector.deviceEnabled") == nil || d.bool(forKey: "prospector.deviceEnabled"))
+            ((d.object(forKey: "prospector.deviceEnabled") == nil || d.bool(forKey: "prospector.deviceEnabled")) ||
+             (d.object(forKey: "cube.deviceEnabled") == nil || d.bool(forKey: "cube.deviceEnabled")))
     }
     func configure() {
         generation += 1; let version = generation
@@ -157,6 +171,8 @@ enum WeatherAPI {
         let outcome = await Task.detached { () -> String in
             do {
                 guard UserDefaults.standard.bool(forKey: "prospector.weatherSync") else { return "已关闭" }
+                let d = UserDefaults.standard
+                guard d.object(forKey: "prospector.deviceEnabled") == nil || d.bool(forKey: "prospector.deviceEnabled") else { return "Cube 随后台同步发送" }
                 try bridge.syncWeather(value, selectedPath: path, excludingPaths: excluded)
                 return "USB · 天气已同步"
             } catch { return error.localizedDescription }
@@ -173,7 +189,7 @@ struct WeatherSettingsView: View {
     var body: some View {
         Form {
             Section("小猫窗外天气") {
-                Toggle("同步真实天气到13 / 14号主题", isOn: $enabled).onChange(of: enabled) { _ in model.configure() }
+                Toggle("同步真实天气到扫描仪 / Cube 小猫主题", isOn: $enabled).onChange(of: enabled) { _ in model.configure() }
                 if let city = model.city { LabeledContent("当前城市", value: city.title) }
                 HStack {
                     TextField("搜索城市（中文、拼音或英文）", text: $model.query).onSubmit { model.search() }
@@ -181,7 +197,7 @@ struct WeatherSettingsView: View {
                 }
                 ForEach(model.results) { city in Button(city.title) { model.select(city) } }
                 LabeledContent("天气同步", value: model.status)
-                Text("每15分钟更新天气。窗景跟随当地昼夜，室内保留主题配色；超过1小时标记未更新。无需定位权限。后台同步与扫描仪开关需开启。使用 DYA 时请关闭天气与 AI 同步。")
+                Text("每15分钟更新天气。窗景跟随当地昼夜，室内保留主题配色；超过1小时标记未更新。无需定位权限。后台同步与对应设备开关需开启。使用 DYA 时请关闭天气与 AI 同步。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("数据来源") {
