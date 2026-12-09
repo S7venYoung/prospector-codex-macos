@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 
 enum CubeProtocol {
+    static func agentFrame(_ state: CodexAgentState) -> String { "AGENT1 \(state.rawValue)\n" }
     static func clockFrame(now: Date = Date(), timeZone: TimeZone = .current) -> String {
         "CLOCK1 \(Int64(now.timeIntervalSince1970)) \(timeZone.secondsFromGMT(for: now))\n"
     }
@@ -114,6 +115,39 @@ final class CubeBridge {
         return successes.joined(separator: " + ") + warning + (weatherWarnings.isEmpty ? "" : "（" + weatherWarnings.joined(separator: "，") + "）")
     }
 
+    func syncAgent(_ state: CodexAgentState) throws -> String {
+        let settings = UserDefaults.standard
+        var sent: [String] = [], errors: [String] = []
+        // Reach Wi-Fi before USB discovery: unplugged serial devices must not delay AI updates.
+        if settings.bool(forKey: "cube.wifiEnabled") {
+            do {
+                try sendWiFi(CubeProtocol.agentFrame(state), host: settings.string(forKey: "cube.wifiHost") ?? "",
+                             token: settings.string(forKey: "cube.wifiToken") ?? "")
+                return "Wi-Fi · AI 已同步"
+            } catch { errors.append(error.localizedDescription) }
+        }
+        if settings.object(forKey: "cube.usbEnabled") == nil || settings.bool(forKey: "cube.usbEnabled") {
+            do {
+                try SerialTransportGate.access {
+                    var excluded = Set<String>()
+                    if let path = SerialTransportGate.prospectorPath { excluded.insert(path) }
+                    if settings.object(forKey: "prospector.deviceEnabled") == nil || settings.bool(forKey: "prospector.deviceEnabled") {
+                        let path = settings.string(forKey: "prospector.serialPath") ?? ""
+                        if !path.isEmpty { excluded.insert(path) }
+                    }
+                    let port = try usbPort(excludingPaths: excluded)
+                    guard port.supportsAgent else { throw BridgeError.serial("Cube 固件不支持 AI 状态，请更新") }
+                    try port.write(CubeProtocol.agentFrame(state))
+                    let reply = try port.waitLine(timeout: 2) { $0 == "OK" || $0 == "ERR" }
+                    guard reply == "OK" else { throw BridgeError.serial("Cube 拒绝 AI 状态") }
+                }
+                sent.append("USB")
+            } catch { errors.append(error.localizedDescription) }
+        }
+        guard !sent.isEmpty else { throw BridgeError.serial(errors.isEmpty ? "请启用 Cube USB 或 Wi-Fi 同步" : errors.joined(separator: "；")) }
+        return sent.joined(separator: " + ") + " · AI 已同步" + (errors.isEmpty ? "" : "（另一通道未连接）")
+    }
+
     private func usbPort(excludingPaths: Set<String>) throws -> CubeSerialPort {
         let selected = (UserDefaults.standard.string(forKey: "cube.serialPath") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -144,6 +178,8 @@ final class CubeBridge {
                 port.supportsWeather = (try? port.waitLine(timeout: 1, matching: { $0 == "CUBE-WEATHER/1" })) != nil
                 try port.write("CAPSCLOCK\n")
                 port.supportsClock = (try? port.waitLine(timeout: 1, matching: { $0 == "CUBE-CLOCK/1" })) != nil
+                try port.write("CAPSAGENT\n")
+                port.supportsAgent = (try? port.waitLine(timeout: 1, matching: { $0 == "CUBE-AGENT/1" })) != nil
                 serial = port; connectedPath = path
                 SerialTransportGate.setCubePath(path)
                 return port
@@ -200,6 +236,7 @@ private final class CubeSerialPort {
     var supportsHostMetrics = false
     var supportsWeather = false
     var supportsClock = false
+    var supportsAgent = false
     private let fd: Int32
     private var input: [UInt8] = []
     private var lines: [String] = []

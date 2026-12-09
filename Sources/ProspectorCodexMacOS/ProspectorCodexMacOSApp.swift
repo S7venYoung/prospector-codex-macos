@@ -67,6 +67,7 @@ struct SyncSettingsView: View {
     @AppStorage("prospector.deviceEnabled") private var prospectorEnabled = true
     @AppStorage("prospector.serialPath") private var prospectorPath = ""
     @AppStorage("prospector.agentSync") private var agentEnabled = false
+    @AppStorage("cube.agentSync") private var cubeAgentEnabled = true
     @AppStorage("cube.usbEnabled") private var usb = true
     @AppStorage("cube.wifiEnabled") private var wifi = false
     @AppStorage("cube.serialPath") private var serialPath = ""
@@ -89,8 +90,11 @@ struct SyncSettingsView: View {
 
             Section("小智 Cube · USB / Wi-Fi") {
                 Toggle("同步小智 Cube", isOn: $cubeEnabled)
-                    .onChange(of: cubeEnabled) { _ in model.weather.configure() }
+                    .onChange(of: cubeEnabled) { _ in model.configureAgent() }
                 if cubeEnabled {
+                    Toggle("同步 Cube 小黑猫 AI 状态", isOn: $cubeAgentEnabled)
+                        .onChange(of: cubeAgentEnabled) { _ in model.configureAgent() }
+                    if cubeAgentEnabled { LabeledContent("Cube AI", value: model.cubeAgentConnection) }
                     Toggle("USB 同步（优先）", isOn: $usb)
                     TextField("串口路径（留空自动识别）", text: $serialPath)
                     Toggle("Wi-Fi 同步", isOn: $wifi)
@@ -170,6 +174,12 @@ final class SyncModel: ObservableObject {
     lazy var weather = WeatherModel(bridge: prospectorBridge)
     private let agentQueue = DispatchQueue(label: "dev.s7venyoung.agent-activity", qos: .utility)
     private lazy var agentService = AgentActivityService(bridge: prospectorBridge)
+    private let cubeAgentQueue = DispatchQueue(label: "dev.s7venyoung.cube-agent", qos: .utility)
+    private let cubeAgentService = CubeAgentActivityService()
+    private var cubeAgentTimer: Timer?
+    private var cubeAgentPolling = false
+    private var cubeAgentVersion = 0
+    @Published var cubeAgentConnection = "等待同步"
     private var agentTimer: Timer?
     private var agentPolling = false
     private var agentVersion = 0
@@ -222,6 +232,7 @@ final class SyncModel: ObservableObject {
     }
     func configureAgent() {
         weather.configure()
+        configureCubeAgent()
         agentTimer?.invalidate(); agentTimer = nil
         agentVersion += 1
         let config = agentConfiguration(), service = agentService
@@ -245,6 +256,36 @@ final class SyncModel: ObservableObject {
                 self.agentPolling = false
                 guard self.agentVersion == version else { return }
                 self.agentState = result.state; self.agentConnection = result.connection
+            }
+        }
+    }
+
+    private var cubeAgentEnabled: Bool {
+        let d = UserDefaults.standard
+        return (d.object(forKey: "prospector.autoSync") == nil || d.bool(forKey: "prospector.autoSync")) &&
+            (d.object(forKey: "cube.deviceEnabled") == nil || d.bool(forKey: "cube.deviceEnabled")) &&
+            (d.object(forKey: "cube.agentSync") == nil || d.bool(forKey: "cube.agentSync"))
+    }
+    private func configureCubeAgent() {
+        cubeAgentTimer?.invalidate(); cubeAgentTimer = nil; cubeAgentVersion += 1
+        pollCubeAgent()
+        guard cubeAgentEnabled else { return }
+        cubeAgentTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.pollCubeAgent() }
+        }
+    }
+    private func pollCubeAgent() {
+        guard !cubeAgentPolling else { return }
+        cubeAgentPolling = true
+        let enabled = cubeAgentEnabled, service = cubeAgentService, version = cubeAgentVersion
+        cubeAgentQueue.async {
+            let result = service.poll(enabled: enabled)
+            DispatchQueue.main.async {
+                self.cubeAgentPolling = false
+                guard version == self.cubeAgentVersion else {
+                    self.pollCubeAgent(); return
+                }
+                self.cubeAgentConnection = result.connection
             }
         }
     }
