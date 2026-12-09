@@ -13,7 +13,13 @@ enum CubeProtocol {
         if version >= 3 {
             let reset = metrics.usedPercent != nil ? metrics.primaryResetAt : nil
             let offset = reset.map { timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double($0))) } ?? 0
-            return "CODEX3 \(left) \(week) \(tokens) \(metrics.quotaAgeSeconds) 120 \(reset.map(String.init) ?? "-1") \(offset)\n"
+            let body = "\(left) \(week) \(tokens) \(metrics.quotaAgeSeconds) 120 \(reset.map(String.init) ?? "-1") \(offset)"
+            if version >= 4 {
+                let weekly = metrics.weekUsedPercent != nil ? metrics.secondaryResetAt : nil
+                let weeklyOffset = weekly.map { timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double($0))) } ?? 0
+                return "CODEX4 \(body) \(weekly.map(String.init) ?? "-1") \(weeklyOffset)\n"
+            }
+            return "CODEX3 \(body)\n"
         }
         return "CODEX2 \(left) \(week) \(tokens) \(metrics.quotaAgeSeconds) 120\n"
     }
@@ -90,11 +96,12 @@ final class CubeBridge {
         } else { disconnect() }
         if settings.bool(forKey: "cube.wifiEnabled") {
             do {
-                try sendWiFi(CubeProtocol.frame(metrics, version: 3), host: settings.string(forKey: "cube.wifiHost") ?? "",
-                             token: settings.string(forKey: "cube.wifiToken") ?? "", fallback: frame)
-                // Old firmware rejects HOST1 with HTTP 400; keep its quota sync working.
+                try sendWiFi(CubeProtocol.frame(metrics, version: 4), host: settings.string(forKey: "cube.wifiHost") ?? "",
+                             token: settings.string(forKey: "cube.wifiToken") ?? "",
+                             fallback: CubeProtocol.frame(metrics, version: 3), legacyFallback: frame)
+                // Unsupported host telemetry must never overwrite richer quota/reset data.
                 try sendWiFi(hostFrame, host: settings.string(forKey: "cube.wifiHost") ?? "",
-                             token: settings.string(forKey: "cube.wifiToken") ?? "", fallback: frame)
+                             token: settings.string(forKey: "cube.wifiToken") ?? "", ignoreUnsupported: true)
                 successes.append("Wi-Fi")
                 do {
                     try sendWiFi(CubeProtocol.clockFrame(), host: settings.string(forKey: "cube.wifiHost") ?? "",
@@ -167,6 +174,10 @@ final class CubeBridge {
                 if (try? port.waitLine(timeout: 1, matching: { $0 == "CUBE-CODEX/3" })) != nil {
                     port.protocolVersion = 3
                 }
+                try port.write("CAPS4\n")
+                if (try? port.waitLine(timeout: 1, matching: { $0 == "CUBE-CODEX/4" })) != nil {
+                    port.protocolVersion = 4
+                }
                 try port.write("CAPSHOST\n")
                 if let reply = try? port.waitLine(timeout: 1, matching: {
                     $0 == "CUBE-HOST-METRICS/1" || $0 == "CUBE-HOST-METRICS/0"
@@ -188,7 +199,8 @@ final class CubeBridge {
         throw BridgeError.serial("未发现新版 Cube；请检查固件和 115200 波特率串口")
     }
 
-    private func sendWiFi(_ frame: String, host: String, token: String, fallback: String? = nil, ignoreUnsupported: Bool = false) throws {
+    private func sendWiFi(_ frame: String, host: String, token: String, fallback: String? = nil,
+                          legacyFallback: String? = nil, ignoreUnsupported: Bool = false) throws {
         let host = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let pieces = host.split(separator: ".", omittingEmptySubsequences: false)
         guard pieces.count == 4, pieces.allSatisfy({ Int($0).map { (0...255).contains($0) } ?? false }),
@@ -216,7 +228,7 @@ final class CubeBridge {
         if status == 400 && ignoreUnsupported { return }
         if status == 400, let fallback {
             // Only a syntax rejection permits fallback; never mask auth/network failures.
-            return try sendWiFi(fallback, host: host, token: token)
+            return try sendWiFi(fallback, host: host, token: token, fallback: legacyFallback)
         }
         guard success else { throw BridgeError.serial(error?.localizedDescription ?? "Cube 拒绝同步，请核对配对码") }
     }
