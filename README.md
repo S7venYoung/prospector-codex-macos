@@ -114,3 +114,16 @@ Studio metrics subsystem. Data older than one hour is marked stale on the screen
 Weather sync is opt-in; disable both weather and AI sync before opening DYA.
 Weather data by [Open-Meteo](https://open-meteo.com/), CC BY 4.0; free hosted API
 for non-commercial use. City search data is supplied through its geocoding API.
+
+## China weather provider (QWeather)
+
+Weather and city lookup now use QWeather, including current weather v1.
+In Weather Window, save your account-specific API Host and API Key, then search
+and select your city/district. The key is kept in macOS Keychain and sent only
+in the X-QW-Api-Key header; no credentials belong in the repository.
+No Open-Meteo requests or automatic fallback remain. Existing selected coordinates
+are retained; reselect your district if the old location was too broad.
+The existing Cube/Scanner weather payloads, quota, AI state and local clock are
+unchanged. Weather source attributions are displayed in the settings.
+Without configured credentials, fetching reports a configuration error; live
+provider access requires your account's permissions/quota.

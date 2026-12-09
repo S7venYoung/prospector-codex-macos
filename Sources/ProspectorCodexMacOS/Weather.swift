@@ -15,14 +15,15 @@ struct WindowWeather: Equatable, Sendable {
     let temperatureDeciC: Int
     let isDay: Bool
     let observedAt: Date
+    var attributions: [String] = []
     static func category(_ code: Int) -> UInt32? {
         switch code {
-        case 0, 1: return 1
-        case 2, 3: return 2
-        case 45, 48: return 5
-        case 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82: return 3
-        case 71, 73, 75, 77, 85, 86: return 4
-        case 95, 96, 99: return 6
+        case 100: return 1
+        case 101...104: return 2
+        case 302...304: return 6
+        case 300, 301, 305...318, 399: return 3
+        case 400...410, 499: return 4
+        case 500...515: return 5
         default: return nil
         }
     }
@@ -41,51 +42,15 @@ struct WindowWeather: Equatable, Sendable {
     }
     static let disabled = WindowWeather(kind: 0, temperatureDeciC: 0, isDay: true, observedAt: Date())
 }
-enum WeatherAPI {
-    private struct Search: Decodable { let results: [WeatherCity]? }
-    private struct Forecast: Decodable {
-        struct Current: Decodable { let time: Double; let temperature_2m: Double; let weather_code: Int; let is_day: Int }
-        let current: Current
-    }
-    private static func get(_ url: URL) async throws -> Data {
-        var request = URLRequest(url: url); request.timeoutInterval = 15
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200, data.count < 1_000_000 else {
-            throw BridgeError.serial("天气服务暂不可用")
-        }
-        return data
-    }
-    static func search(_ name: String) async throws -> [WeatherCity] {
-        var u = URLComponents(string: "https://geocoding-api.open-meteo.com/v1/search")!
-        u.queryItems = [.init(name: "name", value: name), .init(name: "count", value: "8"), .init(name: "language", value: "zh")]
-        return try JSONDecoder().decode(Search.self, from: await get(u.url!)).results ?? []
-    }
-    static func decode(_ data: Data, now: Date = Date()) throws -> WindowWeather {
-        let v = try JSONDecoder().decode(Forecast.self, from: data).current
-        guard v.temperature_2m.isFinite, (-80...60).contains(v.temperature_2m),
-              let kind = WindowWeather.category(v.weather_code), (0...1).contains(v.is_day),
-              v.time.isFinite, v.time <= now.timeIntervalSince1970 + 300,
-              v.time >= now.timeIntervalSince1970 - 604800 else {
-            throw BridgeError.serial("天气数据无效；保留最近天气")
-        }
-        return WindowWeather(kind: kind, temperatureDeciC: Int((v.temperature_2m * 10).rounded()),
-            isDay: v.is_day == 1, observedAt: Date(timeIntervalSince1970: v.time))
-    }
-    static func current(_ city: WeatherCity) async throws -> WindowWeather {
-        guard (-90...90).contains(city.latitude), (-180...180).contains(city.longitude) else { throw BridgeError.invalidResponse }
-        var u = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
-        u.queryItems = [.init(name: "latitude", value: String(city.latitude)), .init(name: "longitude", value: String(city.longitude)),
-            .init(name: "current", value: "temperature_2m,weather_code,is_day"), .init(name: "timeformat", value: "unixtime"), .init(name: "forecast_days", value: "1")]
-        return try decode(await get(u.url!))
-    }
-}
-
 @MainActor final class WeatherModel: ObservableObject {
     @Published var query = ""
+    @Published var apiHost = UserDefaults.standard.string(forKey: "prospector.qweatherHost") ?? ""
+    @Published var apiKey = ""
     @Published var results: [WeatherCity] = []
     @Published var searching = false
     @Published var status = "未启用"
     @Published var city: WeatherCity?
+    @Published var attributions: [String] = []
     private let bridge: ProspectorSerialBridge
     private var task: Task<Void, Never>?
     private var cached: WindowWeather?
@@ -96,6 +61,15 @@ enum WeatherAPI {
     init(bridge: ProspectorSerialBridge) {
         self.bridge = bridge
         if let data = UserDefaults.standard.data(forKey: "prospector.weatherCity") { city = try? JSONDecoder().decode(WeatherCity.self, from: data) }
+    }
+    func saveProvider() {
+        do {
+            let config = try QWeatherConfiguration(host: apiHost, key: apiKey.isEmpty ? (WeatherCredential.read() ?? "") : apiKey)
+            try WeatherCredential.save(config.key)
+            UserDefaults.standard.set(config.host, forKey: "prospector.qweatherHost")
+            apiHost = config.host; apiKey = ""; cached = nil; fetchedAt = .distantPast; retryAt = .distantPast
+            results = []; status = "和风天气配置已保存"; configure()
+        } catch { status = error.localizedDescription }
     }
     func search() {
         let name = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -155,10 +129,10 @@ enum WeatherAPI {
             do {
                 let value = try await WeatherAPI.current(city)
                 guard !Task.isCancelled, version == generation else { return }
-                cached = value; fetchedAt = Date(); retryAt = .distantPast
+                cached = value; attributions = value.attributions; fetchedAt = Date(); retryAt = .distantPast
             } catch {
                 guard !Task.isCancelled, version == generation else { return }
-                retryAt = Date().addingTimeInterval(60); failure = "天气更新失败"
+                retryAt = Date().addingTimeInterval(60); failure = "天气更新失败：\(error.localizedDescription)"
             }
         }
         guard !Task.isCancelled, version == generation, enabled else { return }
@@ -188,6 +162,14 @@ struct WeatherSettingsView: View {
     @AppStorage("prospector.weatherSync") private var enabled = false
     var body: some View {
         Form {
+            Section("和风天气") {
+                TextField("专属 API Host（不含 https://）", text: $model.apiHost)
+                SecureField("API Key（留空保留已保存凭据）", text: $model.apiKey)
+                Button("保存天气服务配置") { model.saveProvider() }
+                Link("打开和风天气控制台", destination: URL(string: "https://console.qweather.com/")!)
+                Text("API Key 保存在 macOS 钥匙串中。城市搜索与实时天气均使用和风天气，不再请求原天气服务。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("小猫窗外天气") {
                 Toggle("同步真实天气到扫描仪 / Cube 小猫主题", isOn: $enabled).onChange(of: enabled) { _ in model.configure() }
                 if let city = model.city { LabeledContent("当前城市", value: city.title) }
@@ -201,8 +183,11 @@ struct WeatherSettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("数据来源") {
-                Link("Weather data by Open-Meteo.com · CC BY 4.0", destination: URL(string: "https://open-meteo.com/")!)
-                Text("当地天气模型估计，非设备实测。免费接口限个人非商业用途。城市坐标只发送给天气服务。")
+                ForEach(model.attributions, id: \.self) { source in
+                    if let url = URL(string: source), url.scheme == "https" { Link(source, destination: url) }
+                }
+                Link("天气数据由和风天气提供", destination: URL(string: "https://www.qweather.com/")!)
+                Text("天气为服务商提供的当地实况分析，非屏幕传感器实测。城市坐标只发送给和风天气；费用与额度以你的开发者账号为准。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }.formStyle(.grouped).padding(22).navigationTitle("天气窗景")
